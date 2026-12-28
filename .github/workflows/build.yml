@@ -1,4 +1,3 @@
-
 name: Build NanoPi R2S (Fast)
 
 on:
@@ -20,7 +19,6 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 350
-
     env:
       DEBIAN_FRONTEND: noninteractive
       CCACHE_DIR: ${{ github.workspace }}/openwrt/.ccache
@@ -51,7 +49,6 @@ jobs:
       - name: 极速安装编译依赖
         run: |
           sudo apt-get update -o Acquire::Retries=3
-
           sudo apt-get install -y --no-install-recommends \
             -o Acquire::Retries=3 \
             build-essential \
@@ -110,7 +107,6 @@ jobs:
             scons \
             genisoimage \
             p7zip-full
-
           df -h
 
       - name: 拉取 ImmortalWrt 源码
@@ -138,7 +134,6 @@ jobs:
         run: |
           sed -i 's/192.168.1.1/192.168.6.1/g' \
             package/base-files/files/bin/config_generate
-
           grep "192.168.6.1" \
             package/base-files/files/bin/config_generate
 
@@ -206,11 +201,10 @@ jobs:
           CONFIG_TARGET_rockchip=y
           CONFIG_TARGET_rockchip_armv8=y
           CONFIG_TARGET_rockchip_armv8_DEVICE_friendlyarm_nanopi-r2s=y
-          CONFIG_TARGET_ROOTFS_PARTSIZE=256
+          CONFIG_TARGET_ROOTFS_PARTSIZE=1024
 
           CONFIG_DEVEL=y
           CONFIG_CCACHE=y
-
           # CONFIG_PACKAGE_dnsmasq is not set
           CONFIG_PACKAGE_dnsmasq-full=y
           CONFIG_PACKAGE_curl=y
@@ -224,7 +218,6 @@ jobs:
           CONFIG_PACKAGE_luci-theme-argon=y
 
           CONFIG_PACKAGE_luci-app-openclash=y
-
           CONFIG_PACKAGE_luci-app-passwall=y
           CONFIG_PACKAGE_luci-i18n-passwall-zh-cn=y
           CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Xray=y
@@ -234,7 +227,6 @@ jobs:
 
           CONFIG_PACKAGE_luci-app-mosdns=y
           CONFIG_PACKAGE_luci-i18n-mosdns-zh-cn=y
-
           CONFIG_PACKAGE_luci-app-zerotier=y
           CONFIG_PACKAGE_luci-i18n-zerotier-zh-cn=y
 
@@ -249,7 +241,6 @@ jobs:
 
           CONFIG_PACKAGE_luci-app-filemanager=y
           CONFIG_PACKAGE_luci-i18n-filemanager-zh-cn=y
-
           CONFIG_PACKAGE_luci-app-vlmcsd=y
           CONFIG_PACKAGE_luci-i18n-vlmcsd-zh-cn=y
           EOF
@@ -265,7 +256,6 @@ jobs:
             .config
 
           missing=0
-
           while IFS= read -r item; do
             if ! grep -Fxq "$item" .config; then
               echo "::warning::未启用配置 $item"
@@ -283,7 +273,6 @@ jobs:
         working-directory: openwrt
         run: |
           make download -j8 || make download -j4
-
           find dl -type f -size -1024c -delete
 
           make download -j4
@@ -325,7 +314,6 @@ jobs:
         working-directory: openwrt
         run: |
           ls -lh bin/targets/rockchip/armv8/
-
           find bin/targets/rockchip/armv8 \
             -maxdepth 1 \
             -name '*.img.gz' \
