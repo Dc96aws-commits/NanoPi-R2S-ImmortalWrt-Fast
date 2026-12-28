@@ -1,0 +1,369 @@
+
+name: Build NanoPi R2S (Fast)
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: 'ImmortalWrt 稳定分支'
+        required: true
+        default: 'openwrt-25.12'
+        type: choice
+        options:
+          - openwrt-25.12
+          - openwrt-24.10
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+
+    env:
+      DEBIAN_FRONTEND: noninteractive
+      CCACHE_DIR: ${{ github.workspace }}/openwrt/.ccache
+      CCACHE_MAXSIZE: 4G
+      CCACHE_COMPRESS: true
+      CCACHE_COMPILERCHECK: content
+
+    steps:
+      - name: 检查服务器配置
+        run: |
+          nproc
+          lscpu
+          free -h
+          df -h
+
+      - name: 清理磁盘空间
+        run: |
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /opt/ghc \
+            /usr/local/lib/android \
+            /usr/local/share/boost \
+            /opt/hostedtoolcache/CodeQL
+
+          sudo apt-get clean
+          df -h
+
+      - name: 极速安装编译依赖
+        run: |
+          sudo apt-get update -o Acquire::Retries=3
+
+          sudo apt-get install -y --no-install-recommends \
+            -o Acquire::Retries=3 \
+            build-essential \
+            clang \
+            flex \
+            bison \
+            g++ \
+            gawk \
+            gcc-multilib \
+            g++-multilib \
+            gettext \
+            git \
+            libncurses-dev \
+            libssl-dev \
+            python3 \
+            python3-setuptools \
+            python3-pyelftools \
+            python3-dev \
+            rsync \
+            swig \
+            unzip \
+            zlib1g-dev \
+            file \
+            wget \
+            curl \
+            ccache \
+            cmake \
+            ninja-build \
+            pkgconf \
+            patch \
+            autoconf \
+            automake \
+            autopoint \
+            libtool \
+            libelf-dev \
+            libglib2.0-dev \
+            libgmp-dev \
+            libmpc-dev \
+            libmpfr-dev \
+            libreadline-dev \
+            libfuse-dev \
+            device-tree-compiler \
+            gperf \
+            help2man \
+            intltool \
+            texinfo \
+            asciidoc \
+            xmlto \
+            qemu-utils \
+            squashfs-tools \
+            cpio \
+            bzip2 \
+            zstd \
+            xxd \
+            jq \
+            scons \
+            genisoimage \
+            p7zip-full
+
+          df -h
+
+      - name: 拉取 ImmortalWrt 源码
+        run: |
+          git clone --depth 1 --single-branch \
+            -b "${{ inputs.branch }}" \
+            https://github.com/immortalwrt/immortalwrt.git \
+            openwrt
+
+          cd openwrt
+          git log -1 --oneline
+
+      - name: 恢复下载与编译缓存
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            openwrt/dl
+            openwrt/.ccache
+          key: r2s-fast-${{ inputs.branch }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            r2s-fast-${{ inputs.branch }}-
+
+      - name: 修改默认后台 IP
+        working-directory: openwrt
+        run: |
+          sed -i 's/192.168.1.1/192.168.6.1/g' \
+            package/base-files/files/bin/config_generate
+
+          grep "192.168.6.1" \
+            package/base-files/files/bin/config_generate
+
+      - name: 添加第三方插件源
+        working-directory: openwrt
+        run: |
+          cat >> feeds.conf.default << 'EOF'
+          src-git passwall_packages https://github.com/Openwrt-Passwall/openwrt-passwall-packages.git;main
+          src-git passwall https://github.com/Openwrt-Passwall/openwrt-passwall.git;main
+          src-git openclash https://github.com/vernesong/OpenClash.git;master
+          EOF
+
+          ./scripts/feeds update -a
+
+          rm -rf \
+            feeds/packages/net/v2ray-geodata \
+            feeds/packages/net/mosdns \
+            feeds/luci/applications/luci-app-mosdns
+
+          git clone --depth 1 -b v5 \
+            https://github.com/sbwml/luci-app-mosdns \
+            package/mosdns
+
+          git clone --depth 1 \
+            https://github.com/sbwml/v2ray-geodata \
+            package/v2ray-geodata
+
+          ./scripts/feeds install -a
+
+      - name: 预置 Mihomo ARM64 内核
+        working-directory: openwrt
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p files/etc/openclash/core
+
+          META_URL=$(curl -fsSL --retry 3 \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            https://api.github.com/repos/MetaCubeX/mihomo/releases/latest \
+            | jq -r '.assets[] | select(.name | test("^mihomo-linux-arm64-v[0-9.]+\\.gz$")) | .browser_download_url' \
+            | head -n 1)
+
+          if [ -z "$META_URL" ]; then
+            echo "未找到 Mihomo ARM64 内核"
+            exit 1
+          fi
+
+          echo "Downloading: $META_URL"
+
+          curl -fsSL --retry 3 "$META_URL" \
+            -o /tmp/mihomo.gz
+
+          gunzip -c /tmp/mihomo.gz \
+            > files/etc/openclash/core/clash_meta
+
+          chmod +x files/etc/openclash/core/clash_meta
+
+          file files/etc/openclash/core/clash_meta
+          ls -lh files/etc/openclash/core/clash_meta
+
+      - name: 生成 R2S 固件配置
+        working-directory: openwrt
+        run: |
+          cat > .config << 'EOF'
+          CONFIG_TARGET_rockchip=y
+          CONFIG_TARGET_rockchip_armv8=y
+          CONFIG_TARGET_rockchip_armv8_DEVICE_friendlyarm_nanopi-r2s=y
+          CONFIG_TARGET_ROOTFS_PARTSIZE=256
+
+          CONFIG_DEVEL=y
+          CONFIG_CCACHE=y
+
+          # CONFIG_PACKAGE_dnsmasq is not set
+          CONFIG_PACKAGE_dnsmasq-full=y
+          CONFIG_PACKAGE_curl=y
+          CONFIG_PACKAGE_ca-bundle=y
+          CONFIG_PACKAGE_kmod-tun=y
+          CONFIG_PACKAGE_kmod-nft-tproxy=y
+          CONFIG_PACKAGE_ip-full=y
+
+          CONFIG_PACKAGE_luci=y
+          CONFIG_PACKAGE_luci-i18n-base-zh-cn=y
+          CONFIG_PACKAGE_luci-theme-argon=y
+
+          CONFIG_PACKAGE_luci-app-openclash=y
+
+          CONFIG_PACKAGE_luci-app-passwall=y
+          CONFIG_PACKAGE_luci-i18n-passwall-zh-cn=y
+          CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Xray=y
+          CONFIG_PACKAGE_luci-app-passwall_INCLUDE_SingBox=y
+          CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Hysteria=y
+          CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Shadowsocks_Rust_Client=y
+
+          CONFIG_PACKAGE_luci-app-mosdns=y
+          CONFIG_PACKAGE_luci-i18n-mosdns-zh-cn=y
+
+          CONFIG_PACKAGE_luci-app-zerotier=y
+          CONFIG_PACKAGE_luci-i18n-zerotier-zh-cn=y
+
+          CONFIG_PACKAGE_luci-app-uugamebooster=y
+          CONFIG_PACKAGE_luci-i18n-uugamebooster-zh-cn=y
+
+          CONFIG_PACKAGE_luci-app-ttyd=y
+          CONFIG_PACKAGE_luci-i18n-ttyd-zh-cn=y
+
+          CONFIG_PACKAGE_luci-app-wol=y
+          CONFIG_PACKAGE_luci-i18n-wol-zh-cn=y
+
+          CONFIG_PACKAGE_luci-app-filemanager=y
+          CONFIG_PACKAGE_luci-i18n-filemanager-zh-cn=y
+
+          CONFIG_PACKAGE_luci-app-vlmcsd=y
+          CONFIG_PACKAGE_luci-i18n-vlmcsd-zh-cn=y
+          EOF
+
+          cp .config ../requested.config
+
+          make defconfig
+
+          echo "===== 检查配置 ====="
+
+          grep -qx \
+            'CONFIG_TARGET_rockchip_armv8_DEVICE_friendlyarm_nanopi-r2s=y' \
+            .config
+
+          missing=0
+
+          while IFS= read -r item; do
+            if ! grep -Fxq "$item" .config; then
+              echo "::warning::未启用配置 $item"
+              missing=1
+            fi
+          done < <(grep '^CONFIG_PACKAGE_.*=y$' ../requested.config)
+
+          if [ "$missing" -eq 1 ]; then
+            echo "部分插件或配置未成功启用，请检查警告"
+          fi
+
+          ./scripts/diffconfig.sh > ../final.config
+
+      - name: 并行预下载源码包
+        working-directory: openwrt
+        run: |
+          make download -j8 || make download -j4
+
+          find dl -type f -size -1024c -delete
+
+          make download -j4
+
+          du -sh dl
+          df -h
+
+      - name: 开始编译固件
+        working-directory: openwrt
+        run: |
+          set -o pipefail
+
+          echo "===== CPU 核心数：$(nproc) ====="
+          free -h
+          df -h
+
+          if ! make -j"$(nproc)" 2>&1 | tee ../build.log; then
+            echo "===== 多线程失败，尝试单线程 ====="
+
+            make -j1 V=s 2>&1 | tee ../error.log
+          fi
+
+          echo "===== 编译完成 ====="
+          ccache -s || true
+          df -h
+
+      - name: 保存编译缓存
+        if: always()
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: |
+            openwrt/dl
+            openwrt/.ccache
+          key: r2s-fast-${{ inputs.branch }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: 检查固件输出
+        if: success()
+        working-directory: openwrt
+        run: |
+          ls -lh bin/targets/rockchip/armv8/
+
+          find bin/targets/rockchip/armv8 \
+            -maxdepth 1 \
+            -name '*.img.gz' \
+            -print | grep -q .
+
+      - name: 上传编译完成的固件
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: NanoPi-R2S-Fast-Firmware
+          path: |
+            openwrt/bin/targets/rockchip/armv8/*.img.gz
+            openwrt/bin/targets/rockchip/armv8/sha256sums
+            openwrt/bin/targets/rockchip/armv8/*.manifest
+            openwrt/bin/targets/rockchip/armv8/*.buildinfo
+            final.config
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: 提取失败日志
+        if: failure()
+        run: |
+          if [ -f error.log ]; then
+            tail -n 300 error.log > error-tail.txt
+          elif [ -f build.log ]; then
+            tail -n 300 build.log > error-tail.txt
+          else
+            echo "编译尚未开始，请检查 Actions 步骤日志" \
+              > error-tail.txt
+          fi
+
+      - name: 上传失败日志
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: NanoPi-R2S-Fast-Error
+          path: |
+            error-tail.txt
+            final.config
+            requested.config
+          retention-days: 7
