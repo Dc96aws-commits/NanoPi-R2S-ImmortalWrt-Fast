@@ -11,7 +11,7 @@ on:
         description: auto 优先续编，resume 无断点即停止，fresh 更新源码重建
         type: choice
         options: [auto, resume, fresh]
-        default: auto
+        default: resume
       reset_go:
         description: 清理恢复的 Go 模块和编译缓存（重复出现 Go 缺文件时勾选）
         type: boolean
@@ -51,7 +51,7 @@ jobs:
           file="${GITHUB_WORKFLOW_REF#"$GITHUB_REPOSITORY/"}"
           file="${file%@*}"
           digest=$(sha256sum "repo/$file" | cut -c1-20)
-          prefix="r2s-tree-v3-$BRANCH-$digest-"
+          prefix="r2s-tree-v4-$BRANCH-go127-a-"
           echo "prefix=$prefix" >> "$GITHUB_OUTPUT"
           echo "id=$prefix$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
           echo "### R2S · $BRANCH · $MODE · $digest" >> "$GITHUB_STEP_SUMMARY"
@@ -69,7 +69,11 @@ jobs:
         with:
           path: openwrt
           key: ${{ steps.key.outputs.id }}-lookup
-          restore-keys: ${{ steps.key.outputs.prefix }}
+          restore-keys: |
+            ${{ steps.key.outputs.prefix }}
+            r2s-tree-v3-${{ inputs.branch }}-20294adc2a703f79cc14-
+            r2s-tree-v3-${{ inputs.branch }}-0c6394331d853d2c5adf-
+            r2s-tree-v3-${{ inputs.branch }}-
       - name: 仅续编模式不允许静默重建
         if: inputs.mode == 'resume' && !steps.restore.outputs.cache-matched-key
         run: |
@@ -85,6 +89,11 @@ jobs:
             cd openwrt
             test "$(cat .r2s-root)" = "$PWD"
             sha256sum -c .r2s-checks
+            [[ "$(git branch --show-current)" == "$BRANCH" ]]
+            test -f package/pw-components/xray-core/Makefile
+            if [[ "$MATCH" == *-tools ]]; then
+              echo "::warning::只恢复到工具链断点，后续软件包仍须编译。"
+            fi
             if [[ "$RESET_GO" == true ]]; then
               rm -rf dl/go-mod-cache tmp/go-build
             fi
@@ -250,6 +259,49 @@ jobs:
           done < .r2s-request
           [[ "$bad" == 0 ]]
           echo "KMS 服务、管理页和中文包已选中。PassWall 使用 Sing-box 和 Xray。" >> "$GITHUB_STEP_SUMMARY"
+      - name: Xray 专用 Go 1.27（官方 Linux x64，核对 SHA256）
+        id: sdk
+        working-directory: openwrt
+        run: |
+          sdk="$RUNNER_TEMP/r2s-sdk"
+          mkdir -p "$sdk"
+          curl --retry 3 -fsSL 'https://go.dev/dl/?mode=json&include=all' -o "$sdk/list.json"
+          jq -r '.[] | select(.stable and (.version | startswith("go1.27."))) | .files[] |
+            select(.os=="linux" and .arch=="amd64" and .kind=="archive") |
+            [.filename,.sha256] | @tsv' "$sdk/list.json" > "$sdk/releases"
+          [[ -s "$sdk/releases" ]] || { echo "::error::Go 官方未列出 1.27 稳定版，停止"; exit 1; }
+          read -r archive sha < <(sort -Vr "$sdk/releases")
+          [[ "$archive" =~ ^go1\.27\.[0-9]+\.linux-amd64\.tar\.gz$ && "$sha" =~ ^[0-9a-f]{64}$ ]]
+          curl --retry 3 -fsSL "https://go.dev/dl/$archive" -o "$sdk/go.tgz"
+          echo "$sha  $sdk/go.tgz" | sha256sum -c -
+          tar -C "$sdk" -xzf "$sdk/go.tgz"
+          export GOROOT="$sdk/go" GOTOOLCHAIN=local
+          "$GOROOT/bin/go" version | tee ../report/go-version.txt
+          grep -q 'go1\.27\.' ../report/go-version.txt
+          echo "XRAY_SDK=$GOROOT" >> "$GITHUB_ENV"
+          # OpenWrt 使用自己的 Go。仅在 Xray 的构建进程内切换，不改 go.mod。
+          helper=feeds/packages/lang/golang/golang-build.sh
+          test -s "$helper"
+          if [[ ! -f "$helper.r2s-original" ]]; then cp -p "$helper" "$helper.r2s-original"; fi
+          {
+            head -1 "$helper.r2s-original"
+            printf "R2S_SDK=%q\n" "$GOROOT"
+            cat <<'HOOK'
+          case "${GOPATH:-}:$PWD" in
+            *[Xx]ray-core-*|*/pw-components/xray-core*)
+              export GOROOT="$R2S_SDK" GOTOOLCHAIN=local
+              export PATH="$GOROOT/bin:$PATH"
+              hash -r
+              echo "R2S-Xray: $(go version)" >&2
+              [[ "$(go env GOVERSION)" == go1.27.* ]] || exit 42
+              ;;
+          esac
+          HOOK
+            tail -n +2 "$helper.r2s-original"
+          } > "$helper.new"
+          bash -n "$helper.new"
+          if ! cmp -s "$helper.new" "$helper"; then cat "$helper.new" > "$helper"; fi
+          rm "$helper.new"
       - name: 工具链及主机工具
         id: tools
         working-directory: openwrt
@@ -261,8 +313,18 @@ jobs:
           log="../report/${target//\//-}.log"
           echo "$target" > .r2s-state
           echo "开始 $target，日志写入 $log"
+          touch "$log"
+          (
+            while sleep 45; do
+              echo "[$(date +%T)] $target  日志 $(wc -c < "$log") 字节  可用空间 $(df -h . | awk 'NR==2 {print $4}')"
+              tail -2 "$log" | cut -c1-200 | sed 's/^/  | /'
+            done
+          ) &
+          watchpid=$!
+          trap 'kill "$watchpid" 2>/dev/null || true' EXIT
           if ! make -j"$JOBS" "$target" V=s > "$log" 2>&1; then
             tail -80 "$log"
+            if grep -q 'go.mod requires go >=' "$log"; then exit 1; fi
             echo "::warning::$target 并行失败，在当前目录单线程重试"
             if ! make -j1 "$target" V=s >> "$log" 2>&1; then
               tail -180 "$log"
@@ -283,6 +345,27 @@ jobs:
         with:
           path: openwrt
           key: ${{ steps.key.outputs.id }}-tools
+      - name: 优先单编 Xray 并核对二进制中的 Go 版本
+        id: xray
+        working-directory: openwrt
+        run: |
+          remaining=$(( 300*60 - $(date +%s) + START_TS ))
+          (( remaining > 0 ))
+          timeout -k 90s "${remaining}s" ../r2s-make package/pw-components/xray-core/compile
+          found=0
+          while IFS= read -r -d '' bin; do
+            if "$XRAY_SDK/bin/go" version -m "$bin" > ../report/xray-build.txt 2>/dev/null &&
+               grep -Eq ': go1\.27\.[0-9]+' ../report/xray-build.txt &&
+               grep -Eq 'GOARCH=arm64' ../report/xray-build.txt; then
+              head -1 ../report/xray-build.txt | tee -a "$GITHUB_STEP_SUMMARY"
+              found=1
+              break
+            fi
+          done < <(find build_dir/target-aarch64* -type f -iname xray -ipath '*/xray-core-*/*' -print0)
+          if (( !found )); then
+            echo "::error::未能从 Xray 产物确认 Go 1.27 和 arm64，请检查 xray-build.txt 和编译日志"
+            exit 1
+          fi
       - name: 下载并编译，预留失败归档时间
         id: firmware
         working-directory: openwrt
@@ -334,7 +417,7 @@ jobs:
           for log in report/*.log; do
             [[ -f "$log" ]] || continue
             tail -1500 "$log" > "$log.tail.txt"
-            grep -Ei 'error:|failed to build|no space left|fatal:|no required module|build constraints|killed signal' "$log" | tail -100 > "$log.errors.txt" || true
+            grep -Ei 'R2S-Xray|go.mod requires|running go|error:|failed to build|no space left|fatal:|no required module|build constraints|killed signal' "$log" | tail -100 > "$log.errors.txt" || true
           done
           df -h . > report/disk.txt
           for f in .config .r2s-request .r2s-sources .r2s-state; do
@@ -351,7 +434,7 @@ jobs:
           retention-days: 7
       - name: 整理失败现场，保留编译目录、工具链、包和源码
         id: prepare
-        if: failure() && steps.check.outcome == 'success'
+        if: failure() && steps.check.outcome == 'success' && steps.sdk.outcome == 'success'
         working-directory: openwrt
         run: |
           # 不跨运行打包可重新下载的源码压缩包和大型临时缓存。
@@ -380,11 +463,4 @@ jobs:
           PREFIX: ${{ steps.key.outputs.prefix }}
           NEW_KEY: ${{ steps.prepare.outputs.key }}
         run: |
-          if ! gh api -X GET "repos/$GITHUB_REPOSITORY/actions/caches" -f key="$PREFIX" -f ref="$GITHUB_REF" -f sort=created_at -f direction=desc > cache-list.json; then
-            echo "缓存查询失败，保存状态未确认。" >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
-          jq -r '.actions_caches[] | "- \(.key) · \(.size_in_bytes / 1048576 | floor) MiB"' cache-list.json | tee -a "$GITHUB_STEP_SUMMARY"
-          if [[ -n "$NEW_KEY" ]] && ! jq -e --arg k "$NEW_KEY" 'any(.actions_caches[]; .key == $k and .size_in_bytes > 0)' cache-list.json >/dev/null; then
-            echo "⚠️ 未查到本次失败断点，请检查保存步骤及仓库缓存额度。" | tee -a "$GITHUB_STEP_SUMMARY"
-          fi
+          if ! gh api
