@@ -1,0 +1,122 @@
+name: R2S Offline Meta ARM64
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/r2s-offline-meta.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  offline:
+    if: github.event_name == 'workflow_dispatch' || github.event.before == '4da0693eba542587060f2f37ff78128769f83bc7'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+    - name: 获取已验证的 R2S 必应版，不影响原编译任务
+      uses: actions/download-artifact@v4
+      with:
+        github-token: ${{ github.token }}
+        run-id: '52634561752'
+        name: R2S-Bing-Ready-1-1
+        path: src
+    - name: 固定 ARM64 Meta 版本，校验源镜像和上游归档
+      run: |
+        set -euo pipefail
+        base=src/R2S-25.12-Argon-Bing-Reboot-Meta-ext4.img.gz
+        echo "5ad7bb59576c914fe05443e26e2888405305b374d521de043cb7e970e213d34c  $base" | sha256sum -c -
+        ref=10649bf295013b4d219276962ebb8a900678de6d
+        file=clash-linux-arm64.tar.gz
+        curl -fsSL --retry 4 --max-time 90 "https://raw.githubusercontent.com/vernesong/OpenClash/$ref/dev/meta/$file" -o "$file"
+        echo "56c18814557329e65540ad5a9549442261e254209542a31e97d3c9a2c575ec6c  $file" | sha256sum -c -
+        tar -xOzf "$file" > newcore
+        file newcore | grep -F 'ARM aarch64'
+        chmod 755 newcore
+        sudo apt-get -o Acquire::Retries=3 update -qq
+        sudo apt-get install -y --no-install-recommends e2fsprogs qemu-user util-linux
+        qemu-aarch64 ./newcore -v | tee version.txt
+        grep -F 'alpha-g13b484b' version.txt
+        grep -F 'arm64' version.txt
+    - name: 仅更换 Meta，核验文件系统并回读启动文件
+      run: |
+        set -euo pipefail
+        python3 -u - <<'PY'
+        from pathlib import Path as P
+        import runpy,subprocess as sp,re
+        lib=runpy.run_path('.github/scripts/r2s-bing.py')
+        root=P.cwd()
+        src=P('src/R2S-25.12-Argon-Bing-Reboot-Meta-ext4.img.gz')
+        core=lib['CORE']
+        fw=lib['build_fwtool']()
+        part=lib['extract_image'](fw,src,P('meta.json'),root)
+        def read(k):
+            return lib['readfile'](part,'ext4',k)
+        assert lib['sha'](read(core))==lib['OC_SHA']
+        retained=['etc/config/openclash','etc/init.d/openclash','etc/uci-defaults/luci-openclash',
+                  'etc/config/autoreboot','etc/uci-defaults/99-r2s-lan','etc/config/argon',
+                  'usr/libexec/rpcd/luci.argon_wallpaper','usr/bin/vlmcsd','usr/bin/uugamebooster',
+                  'usr/bin/xray','usr/bin/sing-box','etc/openclash/Country.mmdb','etc/openclash/GeoSite.dat']
+        expected={k:lib['sha'](read(k)) for k in retained}
+        P('edit.txt').write_text(f'rm /{core}\nwrite newcore /{core}\nset_inode_field /{core} mode 0100755\n')
+        sp.run(['debugfs','-w','-f','edit.txt',part],check=True)
+        sp.run(['e2fsck','-fn',part],check=True)
+        sp.run(['dd','if='+str(part),'of=disk','bs=1M','seek=64','conv=notrunc','status=none'],check=True)
+        out=P('out')
+        out.mkdir()
+        img=out/'R2S-25.12-Argon-Bing-Meta-g13b484b-ext4.img.gz'
+        with img.open('wb') as w:
+            sp.run(['gzip','-n','-6','-c','disk'],stdout=w,check=True)
+        sp.run([fw,'-I','meta.json',img],check=True)
+        part=lib['extract_image'](fw,img,P('check.json'),root)
+        assert P('check.json').read_bytes()==P('meta.json').read_bytes()
+        assert all(lib['sha'](read(k))==v for k,v in expected.items())
+        cfg=read('etc/config/openclash').decode()
+        assert "option small_flash_memory '0'" in cfg and "option smart_enable '0'" in cfg
+        assert 'meta_core_path="/etc/openclash/core/clash_meta"' in read('etc/init.d/openclash').decode()
+        assert 'linux-arm64' in read('etc/uci-defaults/luci-openclash').decode()
+        assert "option online_wallpaper 'bing'" in read('etc/config/argon').decode()
+        mode=sp.check_output(['debugfs','-R','stat /'+core,part],text=True)
+        assert re.search(r'Mode:\s+0?755',mode)
+        check=read(core)
+        assert check==P('newcore').read_bytes()
+        P('from-image').write_bytes(check)
+        P('from-image').chmod(0o755)
+        print('ARM64 Meta from image',lib['sha'](check),len(check))
+        (out/'SHA256SUMS').write_text(lib['sha'](img.read_bytes())+'  '+img.name+'\n')
+        PY
+    - name: 隔离网络后用真实 ARM64 核心验证最小配置
+      run: |
+        set -euo pipefail
+        mkdir -p test
+        printf '%s\n' 'mode: rule' 'rules:' '  - MATCH,DIRECT' > test/config.yaml
+        offline() {
+          sudo unshare --net -- setpriv --reuid="$(id -u)" --regid="$(id -g)" --clear-groups --no-new-privs \
+            timeout 45 /usr/bin/qemu-aarch64 "$PWD/from-image" "$@"
+        }
+        offline -v | tee tested.txt
+        grep -F 'alpha-g13b484b' tested.txt
+        offline -t -d "$PWD/test" -f "$PWD/test/config.yaml"
+        (cd out; sha256sum -c SHA256SUMS)
+        echo '已从 ext4 回读 Meta 内核，在断网环境运行 -v 和 -t，仅测试 DIRECT 配置。' >> "$GITHUB_STEP_SUMMARY"
+        head -1 tested.txt >> "$GITHUB_STEP_SUMMARY"
+        cat out/SHA256SUMS >> "$GITHUB_STEP_SUMMARY"
+    - uses: actions/upload-artifact@v4
+      with:
+        name: R2S-Offline-Meta-g13b484b-${{ github.run_number }}-${{ github.run_attempt }}
+        path: out/
+        retention-days: 14
+        compression-level: 0
+        if-no-files-found: error
+    - uses: actions/upload-artifact@v4
+      with:
+        name: Meta-ARM64-g13b484b-${{ github.run_number }}-${{ github.run_attempt }}
+        path: clash-linux-arm64.tar.gz
+        retention-days: 14
+        compression-level: 0
+        if-no-files-found: error
