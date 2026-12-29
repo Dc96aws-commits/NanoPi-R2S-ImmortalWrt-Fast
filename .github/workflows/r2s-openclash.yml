@@ -1,0 +1,167 @@
+name: R2S OpenClash Meta + LAN24
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/r2s-openclash.yml']
+  workflow_run:
+    workflows: ['R2S Argon + Scheduled Reboot']
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      source:
+        description: 已成功构建的原始固件，保留原始下载
+        type: choice
+        default: 'R2S-Images-1'
+        options: ['R2S-Images-1', 'R2S-Argon-Reboot-Images-1-1']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  repack:
+    # 仅在创建工作流、指定的定时重启版成功后，以及用户手动发起时运行。
+    if: >-
+      (github.event_name == 'push' && github.event.before == 'e2035b13dd66f59f6839001a989f03c20c822dcc') ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'workflow_run' && github.event.workflow_run.id == 52498215342 &&
+       github.event.workflow_run.head_sha == 'e2035b13dd66f59f6839001a989f03c20c822dcc' &&
+       github.event.workflow_run.conclusion == 'success')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      REBOOT: ${{ github.event_name == 'workflow_run' || inputs.source == 'R2S-Argon-Reboot-Images-1-1' }}
+      ARCHIVE: aae510c46001b8784b1480be94c3c740db9b387e5419604abaafa4189cd99c6d
+      META: 9cb3180fe12147a5d70b46c40686f692cc8e9a4d88848c8da2dcbaf5908a7eb8
+    defaults:
+      run:
+        shell: bash
+    steps:
+    - name: 取回 OpenClash 官方 ARM64 Meta，校验压缩包与可执行文件
+      run: |
+        set -euo pipefail
+        ref=10649bf295013b4d219276962ebb8a900678de6d
+        archive=clash-linux-arm64.tar.gz
+        curl --retry 4 -fsSL --max-time 90 "https://raw.githubusercontent.com/vernesong/OpenClash/$ref/master/meta/$archive" -o "$archive"
+        echo "$ARCHIVE  $archive" | sha256sum -c -
+        tar -xOzf "$archive" > clash_meta
+        echo "$META  clash_meta" | sha256sum -c -
+        file clash_meta | grep 'ARM aarch64'
+        chmod 755 clash_meta
+    - name: 下载源镜像，只读取指定的 R2S 构建
+      uses: actions/download-artifact@v4
+      with:
+        name: ${{ env.REBOOT == 'true' && 'R2S-Argon-Reboot-Images-1-1' || 'R2S-Images-1' }}
+        run-id: ${{ env.REBOOT == 'true' && '52498215342' || '52460282444' }}
+        github-token: ${{ github.token }}
+        path: src
+    - name: 核对原镜像与所需包，准备文件系统工具
+      run: |
+        set -euo pipefail
+        cd src
+        base=immortalwrt-rockchip-armv8-friendlyarm_nanopi-r2s
+        img=$base-ext4-sysupgrade.img.gz
+        for f in "$img" "$base.manifest"; do
+          sha=$(awk -v n="$f" '{sub(/^\*/,"",$2);sub(/^\.\//,"",$2);if($2==n) print $1}' sha256sums)
+          [[ "$sha" =~ ^[a-f0-9]{64}$ ]]
+          echo "$sha  $f" | sha256sum -c -
+        done
+        if [[ "$REBOOT" == false ]]; then
+          echo "465ba8e3976b4f2de0e02db605ee8a3ef9bb690e3eef65c3320f75d2f3906551  $img" | sha256sum -c -
+        fi
+        awk '{print $1}' "$base.manifest" > ../installed
+        required=(vlmcsd luci-app-vlmcsd luci-i18n-vlmcsd-zh-cn luci-app-uugamebooster uugamebooster luci-app-passwall sing-box xray-core luci-app-openclash luci-theme-argon dnsmasq-full)
+        if [[ "$REBOOT" == true ]]; then required+=(luci-app-autoreboot luci-i18n-autoreboot-zh-cn); fi
+        for pkg in "${required[@]}"; do grep -Fx "$pkg" ../installed; done
+        cp "$img" ../payload.gz
+        cd ..
+        sudo apt-get -o Acquire::Retries=2 update -qq
+        sudo apt-get install -y --no-install-recommends e2fsprogs qemu-user
+        rev=04cd252e4e9394ffacd51f56f1f124abc534f715
+        for src in fwtool.c fwimage.h crc32.h utils.h; do
+          curl --retry 4 -fsSL --max-time 30 "https://raw.githubusercontent.com/openwrt/fwtool/$rev/$src" -o "$src"
+        done
+        sha256sum -c - <<'HASH'
+        33167ab596b0ddd86e06b67c0e67aa934911eff2a48242978c040ec3cdc5d8df  fwtool.c
+        d21a249f19559e896a584a1c1a697dac9807c2bb065d4ac730515dbf3af1499c  crc32.h
+        d9a1645453fdb418fc21e055a90c6328655ce647c1f597b9637f019eec5b98d8  fwimage.h
+        f0564a2c3a6d122d5c450c81f9b46357bdecd922157d4a946f999cad893f3b6c  utils.h
+        HASH
+        cc -O2 fwtool.c -o fwtool
+    - name: 在原 ext4 根分区内写入 Mihomo 和带前缀的 LAN 地址
+      run: |
+        set -euo pipefail
+        ./fwtool -i metadata.json -t payload.gz
+        jq -e '.version.target=="rockchip/armv8" and (.version.version|startswith("25.12")) and .supported_devices==["friendlyarm,nanopi-r2s"]' metadata.json
+        gzip -dc payload.gz > disk.img
+        python3 - <<'PY'
+        import struct, os
+        with open('disk.img','rb') as f:
+            mbr = f.read(512)
+        assert mbr[510:512] == b'\x55\xaa' and mbr[466] == 0x83
+        assert struct.unpack_from('<II',mbr,470) == (131072,2097152)
+        assert os.path.getsize('disk.img') >= 1088*1024**2
+        PY
+        dd if=disk.img of=root.ext4 bs=1M skip=64 count=1024 status=none
+        debugfs -R 'cat /etc/uci-defaults/99-r2s-lan' root.ext4 > old-lan
+        grep -F 'network.lan.ipaddr' old-lan
+        cat > lan.sh <<'LAN'
+        #!/bin/sh
+        uci -q delete network.lan.ipaddr
+        uci add_list network.lan.ipaddr='192.168.6.1/24'
+        uci commit network
+        uci set luci.main.mediaurlbase='/luci-static/argon'
+        uci commit luci
+        exit 0
+        LAN
+        cat > edits.txt <<'FS'
+        mkdir /etc/openclash/core
+        write clash_meta /etc/openclash/core/clash_meta
+        set_inode_field /etc/openclash/core/clash_meta mode 0100755
+        rm /etc/uci-defaults/99-r2s-lan
+        write lan.sh /etc/uci-defaults/99-r2s-lan
+        set_inode_field /etc/uci-defaults/99-r2s-lan mode 0100755
+        FS
+        debugfs -w -f edits.txt root.ext4
+        e2fsck -pf root.ext4 || [[ $? == 1 ]]
+        e2fsck -fn root.ext4
+        dd if=root.ext4 of=disk.img bs=1M seek=64 conv=notrunc status=none
+        mkdir output
+        tag=R2S-25.12-LAN24-Meta
+        if [[ "$REBOOT" == true ]]; then tag=$tag-Reboot; fi
+        echo "TAG=$tag" >> "$GITHUB_ENV"
+        gzip -n -3 -c disk.img > "output/$tag-ext4.img.gz"
+        ./fwtool -I metadata.json "output/$tag-ext4.img.gz"
+    - name: 从最终镜像回读内核，在 ARM64 模拟器下运行版本自检
+      run: |
+        set -euo pipefail
+        img="output/$TAG-ext4.img.gz"
+        ./fwtool -T -i check.json "$img" | gzip -dc > check.img
+        cmp metadata.json check.json
+        cmp disk.img check.img
+        dd if=check.img of=verify.ext4 bs=1M skip=64 count=1024 status=none
+        cmp root.ext4 verify.ext4
+        meta=/etc/openclash/core/clash_meta
+        lan=/etc/uci-defaults/99-r2s-lan
+        for f in "$meta" "$lan" /usr/bin/xray /usr/bin/sing-box /usr/bin/vlmcsd /usr/bin/uugamebooster; do
+          debugfs -R "stat $f" verify.ext4 | grep -E 'Type: regular.*Mode: +0?755'
+        done
+        debugfs -R "dump $meta readback" verify.ext4
+        debugfs -R "dump $lan readback.sh" verify.ext4
+        cmp lan.sh readback.sh
+        echo "$META  readback" | sha256sum -c -
+        chmod 755 readback
+        timeout 35 qemu-aarch64 ./readback -v 2>&1 | tee version.txt
+        grep -Eiq '(mihomo|clash)' version.txt
+        grep -Fq 'alpha-gbc76c13' version.txt
+        (cd output && sha256sum *.img.gz > SHA256SUMS)
+        echo '已从成品回读 /etc/openclash/core/clash_meta 并通过 ARM64 版本测试。LAN 为 192.168.6.1/24。' >> "$GITHUB_STEP_SUMMARY"
+        head -n1 version.txt >> "$GITHUB_STEP_SUMMARY"
+        cat output/SHA256SUMS >> "$GITHUB_STEP_SUMMARY"
+    - name: 单独上传通过自检的镜像，保留原固件
+      uses: actions/upload-artifact@v4
+      with:
+        name: ${{ env.TAG }}-${{ github.run_number }}-${{ github.run_attempt }}
+        path: output/
+        compression-level: 0
+        retention-days: 14
+        if-no-files-found: error
