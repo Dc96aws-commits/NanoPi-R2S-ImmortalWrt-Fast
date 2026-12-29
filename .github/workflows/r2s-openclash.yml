@@ -21,7 +21,7 @@ jobs:
   repack:
     # 仅在创建工作流、指定的定时重启版成功后，以及用户手动发起时运行。
     if: >-
-      (github.event_name == 'push' && github.event.before == 'e2035b13dd66f59f6839001a989f03c20c822dcc') ||
+      (github.event_name == 'push' && github.event.before == '9a4aa787aa8a7ba60e7fcfd1234286bacdedae1b') ||
       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
       (github.event_name == 'workflow_run' && github.event.workflow_run.id == 52498215342 &&
        github.event.workflow_run.head_sha == 'e2035b13dd66f59f6839001a989f03c20c822dcc' &&
@@ -81,10 +81,10 @@ jobs:
           curl --retry 4 -fsSL --max-time 30 "https://raw.githubusercontent.com/openwrt/fwtool/$rev/$src" -o "$src"
         done
         sha256sum -c - <<'HASH'
-        33167ab596b0ddd86e06b67c0e67aa934911eff2a48242978c040ec3cdc5d8df  fwtool.c
-        d21a249f19559e896a584a1c1a697dac9807c2bb065d4ac730515dbf3af1499c  crc32.h
-        d9a1645453fdb418fc21e055a90c6328655ce647c1f597b9637f019eec5b98d8  fwimage.h
-        f0564a2c3a6d122d5c450c81f9b46357bdecd922157d4a946f999cad893f3b6c  utils.h
+        60da62488110e201e9798b803e659596bd4c8be5e3985f43d30cd62cfa8f77ad  fwtool.c
+        3b6bf7bfbf2630a99865de82bba980fbe7fe570af145b3f98de3309c27d1e0f2  crc32.h
+        a554fa14e95b9f45c25104d4af4dac7b15cc813e735f0e46405620ac3015a9fa  fwimage.h
+        966073d050dd0ab1fb83ab37e0e802cbc337682df19c0e6adc9a68a2564a0974  utils.h
         HASH
         cc -O2 fwtool.c -o fwtool
     - name: 在原 ext4 根分区内写入 Mihomo 和带前缀的 LAN 地址
