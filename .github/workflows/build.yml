@@ -1,141 +1,403 @@
-name: R2S Recover 4
+name: R2S Build and Verify
 on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/build.yml']
   workflow_dispatch:
     inputs:
       branch:
+        description: 25.12 默认沿用第 4 次源码，24.10 使用分支最新源码
         type: choice
-        description: 第4次运行用的固件分支
         options: [openwrt-25.12, openwrt-24.10]
         default: openwrt-25.12
+      mode:
+        description: auto 优先恢复工具链，resume 没断点就停，fresh 跳过缓存并更新源码
+        type: choice
+        options: [auto, resume, fresh]
+        default: auto
+      reset_go:
+        description: 清理恢复的 Go 模块和编译缓存（重复出现 Go 缺文件时勾选）
+        type: boolean
+        default: false
 permissions:
   contents: read
-  actions: read
+concurrency:
+  group: r2s-${{ github.ref }}-${{ inputs.branch || 'openwrt-25.12' }}
+  cancel-in-progress: false
 jobs:
-  recover:
+  build:
+    # 仅这次修复提交触发一次自动构建，之后从 Actions 手动启动。
+    if: github.event_name == 'workflow_dispatch' || github.event.before == '2c747ca23a4e972942042d3c5fe7be5b8ae73a99'
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 355
+    defaults:
+      run:
+        shell: bash
     env:
-      BASE: r2s-tree-v4-${{ inputs.branch }}-go127-a-52433037461-
+      BRANCH: ${{ inputs.branch || 'openwrt-25.12' }}
+      MODE: ${{ inputs.mode || 'auto' }}
+      OUT: openwrt/bin/targets/rockchip/armv8
+      DEBIAN_FRONTEND: noninteractive
+      CCACHE_DIR: ${{ github.workspace }}/openwrt/.ccache
+      CCACHE_MAXSIZE: 2G
+      CCACHE_COMPILERCHECK: content
+      CCACHE_COMPRESS: 'true'
+      TZ: Asia/Shanghai
     steps:
-      - name: 查询第4次缓存和剩余空间
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          mkdir -p report out
-          df -h .
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
-          df -h .
-          if gh api --method GET "repos/$GITHUB_REPOSITORY/actions/caches" -f key="$BASE" -f ref="$GITHUB_REF" --jq '.actions_caches[] | [.key,.size_in_bytes] | @tsv' > report/cache.txt; then
-            cat report/cache.txt
-          else
-            echo "::warning::无法列出缓存，继续直接尝试恢复"
+    - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+        path: repo
+    - name: 检查工作流末尾、准备版本记录
+      id: key
+      run: |
+        mkdir -p report
+        file="${GITHUB_WORKFLOW_REF#"$GITHUB_REPOSITORY/"}"
+        file="repo/${file%@*}"
+        [[ "$(tail -n1 "$file" | tr -d '\r')" == '# END-R2S-FIX' ]] || { echo '::error::工作流内容缺失，请上传完整文件'; exit 1; }
+        echo "START_TS=$(date +%s)" >> "$GITHUB_ENV"
+        echo "key=r2s-$BRANCH-$(sha256sum "$file" | cut -c1-20)" >> "$GITHUB_OUTPUT"
+        cat > report/pins <<'PINS'
+        . 8ad73ba681cad9344e94cd4ca2093d681fe28471
+        feeds/luci 5dac2a419ba34bf1c300a7aa54e0afc09489515d
+        feeds/packages d9d90fbce5d96da98e82d631cdc9601fca70882b
+        feeds/routing 373928afa46e63cbe273d037397b7ba52a47fb23
+        feeds/telephony c58ec5a6703966dcccb53d0919698c8aba3a9ef5
+        feeds/video 7a151c415af6b67f6715af2fdd2ef00179eaf1fb
+        package/pw-luci 6bef71fb55247a9cc60bb37d6975132d0d8fcda1
+        package/pw-components dbfcde844f84613eb6af24fbc4d59623bb5cbd6b
+        package/oc e553e82e01c697aefbe1555261a503f425e00ccd
+        package/mosdns a8a6caffe04167dbb17407a63463eb4ce7243873
+        package/v2ray-geodata 2e3845caae172326f02b3406048c7a3613f3dee5
+        package/uu 1065ef4ee242dc1b8abfc724b1bb3b7997ac5a1f
+        PINS
+    - name: 准备构建环境
+      run: |
+        sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+        sudo apt-get update -qq
+        sudo apt-get install -y --no-install-recommends build-essential clang flex bison g++ gawk gcc-multilib g++-multilib gettext git libncurses-dev libssl-dev libelf-dev libtool libltdl-dev python3 python3-setuptools python3-pyelftools python3-venv rsync swig unzip zlib1g-dev file wget curl jq patch time subversion cmake ninja-build pkg-config ccache zstd qemu-utils device-tree-compiler genisoimage quilt xsltproc libxml2-utils libglib2.0-dev libgmp-dev libmpfr-dev libmpc-dev
+        df -h .
+        echo "JOBS=$(nproc)" >> "$GITHUB_ENV"
+    - name: 恢复源码和工具链
+      id: restore
+      if: inputs.mode != 'fresh'
+      uses: actions/cache/restore@v4
+      with:
+        path: openwrt
+        key: ${{ steps.key.outputs.key }}-tools
+        fail-on-cache-miss: ${{ inputs.mode == 'resume' }}
+    - name: 恢复上一次失败留下的编译器缓存
+      id: compiler
+      if: steps.restore.outputs.cache-hit == 'true'
+      uses: actions/cache/restore@v4
+      with:
+        path: openwrt/.ccache
+        key: ${{ steps.key.outputs.key }}-ccache
+    - name: 核对工具链或拉取源码
+      env:
+        HIT: ${{ steps.restore.outputs.cache-hit }}
+        RESET_GO: ${{ inputs.reset_go || false }}
+      run: |
+        if [[ "$HIT" == true ]]; then
+          cd openwrt
+          test "$(cat .r2s-root)" = "$PWD"
+          sha256sum -c .r2s-checks
+          if [[ "$BRANCH" == openwrt-25.12 ]]; then diff -u ../report/pins .r2s-sources; fi
+          if [[ "$RESET_GO" == true ]]; then rm -rf dl/go-mod-cache tmp/go-build; fi
+          echo "已恢复工具链，软件包仍须构建。" >> "$GITHUB_STEP_SUMMARY"
+          exit 0
+        fi
+        [[ ! -e openwrt ]] || { echo "::error::缓存解压不完整"; exit 1; }
+        echo "从源码构建 $BRANCH" >> "$GITHUB_STEP_SUMMARY"
+        pins="$PWD/report/pins"
+        pin() { awk -v n="$1" '$1==n {print $2}' "$pins"; }
+        locked=false
+        if [[ "$BRANCH" == openwrt-25.12 && "$MODE" != fresh ]]; then locked=true; fi
+        checkout_src() {
+          local dest=$1 repo=$2 ref=$3 alias=${4:-$1}
+          if $locked; then ref=$(pin "$alias"); [[ "$ref" =~ ^[a-f0-9]{40}$ ]]; fi
+          git init -q "$dest"
+          git -C "$dest" remote add origin "https://github.com/$repo.git"
+          git -C "$dest" fetch -q --depth=1 origin "$ref"
+          git -C "$dest" checkout -q -B "$BRANCH" FETCH_HEAD
+        }
+        checkout_src openwrt immortalwrt/immortalwrt "$BRANCH" .
+        cd openwrt
+        if $locked; then
+          while read -r kind name url; do
+            rev=$(pin "feeds/$name")
+            [[ "$rev" =~ ^[a-f0-9]{40}$ ]]
+            echo "$kind $name ${url%;*}^$rev"
+          done < feeds.conf.default > feeds.conf
+        fi
+        ./scripts/feeds update -a
+        ./scripts/feeds install -a
+        checkout_src package/pw-luci Openwrt-Passwall/openwrt-passwall HEAD
+        checkout_src package/pw-components Openwrt-Passwall/openwrt-passwall-packages HEAD
+        checkout_src package/oc vernesong/OpenClash HEAD
+        checkout_src package/mosdns sbwml/luci-app-mosdns v5
+        checkout_src package/v2ray-geodata sbwml/v2ray-geodata HEAD
+        uu=HEAD
+        if [[ "$BRANCH" == openwrt-24.10 ]]; then uu="$BRANCH"; fi
+        checkout_src package/uu fengqi/luci-app-uugamebooster "$uu"
+        # 仅移除同名 feed 链接，保留其余 feed 内容。
+        for name in luci-app-passwall luci-app-openclash luci-app-mosdns mosdns v2ray-geodata uugamebooster luci-app-uugamebooster; do
+          find package/feeds -type l -name "$name" -delete
+        done
+        find package/pw-components -mindepth 2 -name Makefile -print | while read -r f; do
+          name=$(basename "$(dirname "$f")")
+          find package/feeds -type l -name "$name" -delete
+        done
+        find package/pw-components -type d -name v2ray-geodata -prune -exec rm -rf {} +
+        for dir in . feeds/* package/{pw-luci,pw-components,oc,mosdns,v2ray-geodata,uu}; do
+          if [[ -d "$dir/.git" ]]; then echo "$dir $(git -C "$dir" rev-parse HEAD)"; fi
+        done > .r2s-sources
+        if $locked; then diff -u "$pins" .r2s-sources; fi
+        mkdir -p files/etc/uci-defaults
+        cat > files/etc/uci-defaults/99-r2s-lan <<'SH'
+        #!/bin/sh
+        uci set network.lan.ipaddr='192.168.6.1'
+        uci commit network
+        uci set luci.main.mediaurlbase='/luci-static/argon'
+        uci commit luci
+        exit 0
+        SH
+        chmod +x files/etc/uci-defaults/99-r2s-lan
+        cat > .r2s-request <<'CONFIG'
+        CONFIG_TARGET_rockchip=y
+        CONFIG_TARGET_rockchip_armv8=y
+        CONFIG_TARGET_rockchip_armv8_DEVICE_friendlyarm_nanopi-r2s=y
+        CONFIG_TARGET_ROOTFS_PARTSIZE=1024
+
+        CONFIG_DEVEL=y
+        CONFIG_CCACHE=y
+        # CONFIG_PACKAGE_dnsmasq is not set
+        CONFIG
+        printf 'CONFIG_PACKAGE_%s=y\n' dnsmasq-full curl ca-bundle kmod-tun kmod-nft-tproxy ip-full luci luci-i18n-base-zh-cn luci-theme-argon luci-app-openclash luci-app-passwall luci-i18n-passwall-zh-cn luci-app-passwall_INCLUDE_Xray luci-app-passwall_INCLUDE_SingBox luci-app-mosdns luci-i18n-mosdns-zh-cn luci-app-zerotier luci-i18n-zerotier-zh-cn luci-app-uugamebooster luci-i18n-uugamebooster-zh-cn luci-app-ttyd luci-i18n-ttyd-zh-cn luci-app-wol luci-i18n-wol-zh-cn luci-app-filemanager luci-i18n-filemanager-zh-cn luci-app-vlmcsd luci-i18n-vlmcsd-zh-cn vlmcsd uugamebooster sing-box xray-core mosdns zerotier ttyd >> .r2s-request
+        for opt in Hysteria NaiveProxy Shadowsocks_Rust_Client Shadowsocks_Rust_Server ShadowsocksR_Libev_Client ShadowsocksR_Libev_Server Shadow_TLS Simple_Obfs V2ray_Plugin Xray_Plugin Haproxy; do
+          echo "# CONFIG_PACKAGE_luci-app-passwall_INCLUDE_$opt is not set" >> .r2s-request
+        done
+        for pkg in hysteria naiveproxy shadowsocks-rust-sslocal shadowsocks-rust-ssserver shadowsocksr-libev-ssr-local shadowsocksr-libev-ssr-redir shadowsocksr-libev-ssr-server shadow-tls simple-obfs v2ray-plugin xray-plugin; do
+          echo "# CONFIG_PACKAGE_$pkg is not set" >> .r2s-request
+        done
+        cp .r2s-request .config
+        make defconfig 2>&1 | tee ../report/defconfig.log
+        pwd > .r2s-root
+        sha256sum .config .r2s-request .r2s-sources > .r2s-checks
+    - name: 编译前核对 KMS、UU、PassWall、OpenClash 及原有插件
+      id: check
+      working-directory: openwrt
+      run: |
+        cp .r2s-request ../report/requested.config
+        cp .config ../report/final.config
+        cp .r2s-sources ../report/sources.txt
+        printf '%s\n' vlmcsd luci-app-vlmcsd luci-i18n-vlmcsd-zh-cn luci-app-passwall sing-box xray-core luci-app-openclash luci-app-uugamebooster uugamebooster luci-app-mosdns mosdns luci-app-zerotier zerotier luci-app-ttyd ttyd luci-app-wol luci-app-filemanager luci-theme-argon dnsmasq-full > ../report/required.txt
+        echo '^(hysteria|hysteria2|naiveproxy|shadowsocks-rust-.*|shadowsocksr-libev-.*|shadow-tls|simple-obfs.*|v2ray-plugin|xray-plugin|trojan-plus|tuic-client)$' > ../report/forbidden.txt
+        bad=0
+        while read -r pkg; do
+          if ! grep -Fxq "CONFIG_PACKAGE_$pkg=y" .config; then
+            echo "::error::配置缺少 $pkg"
+            bad=1
           fi
-      - name: 只读恢复第4次运行断点
-        id: old
-        uses: actions/cache/restore@v4
-        with:
-          path: openwrt
-          key: ${{ env.BASE }}1-failed
-          restore-keys: |
-            ${{ env.BASE }}
-          fail-on-cache-miss: true
-      - name: 提取镜像与清单，检查校验和和软件包
-        id: extract
-        env:
-          MATCH: ${{ steps.old.outputs.cache-matched-key }}
-        run: |
-          python3 - <<'PY'
-          import gzip,hashlib,os,re,shutil,sys
-          from pathlib import Path
-          root=Path('openwrt')
-          report=Path('report')
-          out=Path('out')
-          notes=[]
-          def note(s):
-              print(s,flush=True)
-              notes.append(s)
-              (report/'result.txt').write_text('\n'.join(notes)+'\n')
-          key=os.environ['MATCH']
-          note('匹配缓存 '+key)
-          if not (key.startswith(os.environ['BASE']) and key.endswith('-failed')):
-              sys.exit('没有恢复到第4次失败断点，停止')
-          targets=root/'bin'/'targets'
-          files=[p for p in targets.rglob('*') if p.is_file() and not p.is_symlink()
-                 and p.resolve().is_relative_to(targets.absolute()) and 'packages' not in p.parts]
-          (report/'inventory.txt').write_text('\n'.join(str(p) for p in files))
-          for src,dst in [('.config','final.config'),('.r2s-sources','sources.txt'),('.r2s-state','state.txt')]:
-              p=root/src
-              if p.is_file() and not p.is_symlink(): shutil.copyfile(p,report/dst)
-          def r2s(p):
-              return re.search(r'(?<![a-z0-9])nanopi[-_]r2s(?![a-z0-9])',p.name.lower()) is not None
-          images=[p for p in files if r2s(p) and p.name.endswith(('.img','.img.gz')) and p.stat().st_size>0]
-          if not images:
-              note('缓存内没有找到 R2S 镜像，查看 inventory.txt。没有执行编译。')
-              sys.exit(1)
-          required=set('vlmcsd luci-app-vlmcsd luci-i18n-vlmcsd-zh-cn luci-app-passwall sing-box xray-core luci-app-openclash luci-app-uugamebooster uugamebooster luci-app-mosdns mosdns luci-app-zerotier zerotier luci-app-ttyd ttyd luci-app-wol luci-app-filemanager luci-theme-argon dnsmasq-full'.split())
-          forbidden=re.compile(r'^(hysteria|hysteria2|naiveproxy|shadowsocks-rust-.*|shadowsocksr-libev-.*|shadow-tls|simple-obfs.*|v2ray-plugin|xray-plugin|trojan-plus|tuic-client)$')
-          hashes=[]
-          checked=True
-          def digest(p):
-              with p.open('rb') as f: return hashlib.file_digest(f,'sha256').hexdigest()
-          for img in images:
-              h=digest(img)
-              note(img.name+' SHA256 '+h)
-              if img.suffix=='.gz':
-                  with gzip.open(img,'rb') as f:
-                      while f.read(2**20): pass
-              ref=img.parent/'sha256sums'
-              original={}
-              if ref in files:
-                  for line in ref.read_text().splitlines():
-                      fields=line.split(None,1)
-                      if len(fields)==2: original[fields[1].lstrip('*').removeprefix('./')]=fields[0]
-              if img.name not in original:
-                  note('缺原始 SHA256，镜像仅供排查')
-                  checked=False
-              elif h!=original[img.name]:
-                  sys.exit('校验和不匹配，停止发布')
-              dest=out/img.name
-              if dest.exists(): sys.exit('发现同名镜像，请核对目录')
-              shutil.copyfile(img,dest)
-              hashes.append(h+'  '+img.name)
-              manifests=[p for p in files if p.parent==img.parent and p.suffix=='.manifest' and r2s(p)]
-              if not manifests:
-                  note('未找到 R2S 专属清单，不能确认软件包')
-                  checked=False
-                  for p in files:
-                      if p.parent==img.parent and p.suffix=='.manifest': shutil.copyfile(p,report/p.name)
-              for m in manifests:
-                  shutil.copyfile(m,out/m.name)
-                  pkgs={l.split()[0] for l in m.read_text().splitlines() if l.strip()}
-                  missing=sorted(required-pkgs)
-                  extra=sorted(p for p in pkgs if forbidden.fullmatch(p))
-                  note(m.name+' 缺少 '+str(missing)+' 额外核心 '+str(extra))
-                  if missing or extra: checked=False
-          (out/'SHA256SUMS').write_text('\n'.join(hashes)+'\n')
-          label='CHECKED' if checked else 'UNCHECKED'
-          note(label+'，未进行实机启动测试')
-          shutil.copyfile(report/'result.txt',out/'result.txt')
-          with open(os.environ['GITHUB_OUTPUT'],'a') as f: print('label='+label,file=f)
-          with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f: print('\n\n'.join(notes),file=f)
-          PY
-      - name: 上传提取结果
-        if: success() && steps.extract.outputs.label != ''
-        uses: actions/upload-artifact@v4
-        with:
-          name: R2S-4-${{ steps.extract.outputs.label }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: out/
-          compression-level: 0
-          if-no-files-found: error
-      - name: 上传恢复诊断
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: R2S-4-report-${{ github.run_id }}-${{ github.run_attempt }}
-          path: report/
-          if-no-files-found: warn
-      - name: 不将未经核验的包标记为通过
-        if: steps.extract.outputs.label == 'UNCHECKED'
-        run: |
-          echo "::error::已上传供排查的原始镜像，未通过核验，请勿刷入。查看 result.txt"
+        done < ../report/required.txt
+        for line in CONFIG_TARGET_rockchip_armv8_DEVICE_friendlyarm_nanopi-r2s=y CONFIG_TARGET_ROOTFS_PARTSIZE=1024 CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Xray=y CONFIG_PACKAGE_luci-app-passwall_INCLUDE_SingBox=y; do
+          if ! grep -Fxq "$line" .config; then echo "::error::缺少 $line"; bad=1; fi
+        done
+        sed -n 's/^CONFIG_PACKAGE_\(.*\)=[ym]$/\1/p' .config > ../report/selected.txt
+        if grep -Ef ../report/forbidden.txt ../report/selected.txt; then
+          echo "::error::检测到额外独立核心"
+          bad=1
+        fi
+        [[ "$bad" == 0 ]]
+        echo "KMS 服务、管理页和中文包已选中。PassWall 使用 Sing-box 和 Xray。" >> "$GITHUB_STEP_SUMMARY"
+    - name: Xray 专用 Go 1.27（官方 Linux x64，核对 SHA256）
+      id: sdk
+      working-directory: openwrt
+      run: |
+        sdk="$RUNNER_TEMP/r2s-sdk"
+        mkdir -p "$sdk"
+        curl --retry 3 -fsSL 'https://go.dev/dl/?mode=json&include=all' -o "$sdk/list.json"
+        jq -r '.[] | select(.stable and (.version | startswith("go1.27."))) | .files[] |
+          select(.os=="linux" and .arch=="amd64" and .kind=="archive") |
+          [.filename,.sha256] | @tsv' "$sdk/list.json" > "$sdk/releases"
+        [[ -s "$sdk/releases" ]] || { echo "::error::Go 官方未列出 1.27 稳定版，停止"; exit 1; }
+        read -r archive sha < <(sort -Vr "$sdk/releases")
+        [[ "$archive" =~ ^go1\.27\.[0-9]+\.linux-amd64\.tar\.gz$ && "$sha" =~ ^[0-9a-f]{64}$ ]]
+        curl --retry 3 -fsSL "https://go.dev/dl/$archive" -o "$sdk/go.tgz"
+        echo "$sha  $sdk/go.tgz" | sha256sum -c -
+        tar -C "$sdk" -xzf "$sdk/go.tgz"
+        export GOROOT="$sdk/go" GOTOOLCHAIN=local
+        "$GOROOT/bin/go" version | tee ../report/go-version.txt
+        grep -q 'go1\.27\.' ../report/go-version.txt
+        echo "XRAY_SDK=$GOROOT" >> "$GITHUB_ENV"
+        # OpenWrt 使用自己的 Go。仅在 Xray 的构建进程内切换，不改 go.mod。
+        helper=feeds/packages/lang/golang/golang-build.sh
+        test -s "$helper"
+        if [[ ! -f "$helper.r2s-original" ]]; then cp -p "$helper" "$helper.r2s-original"; fi
+        {
+          head -1 "$helper.r2s-original"
+          printf "R2S_SDK=%q\n" "$GOROOT"
+          cat <<'HOOK'
+        case "${GOPATH:-}:$PWD" in
+          *[Xx]ray-core-*|*/pw-components/xray-core*)
+            export GOROOT="$R2S_SDK" GOTOOLCHAIN=local
+            export PATH="$GOROOT/bin:$PATH"
+            hash -r
+            echo "R2S-Xray: $(go version)" >&2
+            [[ "$(go env GOVERSION)" == go1.27.* ]] || exit 42
+            ;;
+        esac
+        HOOK
+          tail -n +2 "$helper.r2s-original"
+        } > "$helper.new"
+        bash -n "$helper.new"
+        if ! cmp -s "$helper.new" "$helper"; then cat "$helper.new" > "$helper"; fi
+        rm "$helper.new"
+    - name: 工具链及主机工具
+      id: tools
+      working-directory: openwrt
+      run: |
+        cat > ../r2s-make <<'SH'
+        #!/usr/bin/env bash
+        set -euo pipefail
+        target=$1
+        log="../report/${target//\//-}.log"
+        echo "$target" > .r2s-state
+        echo "开始 $target，日志写入 $log"
+        touch "$log"
+        (
+          while sleep 45; do
+            echo "[$(date +%T)] $target  日志 $(wc -c < "$log") 字节  可用空间 $(df -h . | awk 'NR==2 {print $4}')"
+            tail -2 "$log" | cut -c1-200 | sed 's/^/  | /'
+          done
+        ) &
+        watchpid=$!
+        trap 'kill "$watchpid" 2>/dev/null || true' EXIT
+        if ! make -j"$JOBS" "$target" V=s > "$log" 2>&1; then
+          tail -80 "$log"
+          if grep -q 'go.mod requires go >=' "$log"; then exit 1; fi
+          echo "::warning::$target 并行失败，在当前目录单线程重试"
+          if ! make -j1 "$target" V=s >> "$log" 2>&1; then
+            tail -180 "$log"
+            exit 1
+          fi
+        fi
+        tail -8 "$log"
+        SH
+        chmod +x ../r2s-make
+        budget=$(( 325*60 - $(date +%s) + START_TS ))
+        (( budget > 0 ))
+        timeout -k 90s "${budget}s" bash -ec '../r2s-make tools/install && ../r2s-make toolchain/install'
+        echo toolchain-ready > .r2s-state
+        sha256sum .config .r2s-request .r2s-sources > .r2s-checks
+    - name: 工具链建好立即保存
+      if: steps.restore.outputs.cache-hit != 'true' && inputs.mode != 'fresh'
+      uses: actions/cache/save@v4
+      continue-on-error: true
+      with:
+        path: openwrt
+        key: ${{ steps.key.outputs.key }}-tools
+    - name: 优先单编 Xray 并核对二进制中的 Go 版本
+      id: xray
+      working-directory: openwrt
+      run: |
+        remaining=$(( 325*60 - $(date +%s) + START_TS ))
+        (( remaining > 0 ))
+        timeout -k 90s "${remaining}s" ../r2s-make package/pw-components/xray-core/compile
+        found=0
+        while IFS= read -r -d '' bin; do
+          if "$XRAY_SDK/bin/go" version -m "$bin" > ../report/xray-build.txt 2>/dev/null &&
+             grep -Eq ': go1\.27\.[0-9]+' ../report/xray-build.txt &&
+             grep -Eq 'GOARCH=arm64' ../report/xray-build.txt; then
+            head -1 ../report/xray-build.txt | tee -a "$GITHUB_STEP_SUMMARY"
+            found=1
+            break
+          fi
+        done < <(find build_dir/target-aarch64* -type f -iname xray -ipath '*/xray-core-*/*' -print0)
+        if (( !found )); then
+          echo "::error::未能从 Xray 产物确认 Go 1.27 和 arm64，请检查 xray-build.txt 和编译日志"
           exit 1
+        fi
+    - name: 下载并编译，预留失败归档时间
+      id: firmware
+      working-directory: openwrt
+      run: |
+        cat > ../build-body <<'SH'
+        set -euo pipefail
+        ../r2s-make download
+        ../r2s-make world
+        SH
+        elapsed=$(( $(date +%s) - START_TS ))
+        remaining=$(( 325*60 - elapsed ))
+        if (( remaining < 60 )); then echo "::error::已到预留归档时间"; exit 1; fi
+        timeout -k 90s "${remaining}s" bash ../build-body
+    - name: 先上传原始镜像和清单，核验失败也可取回
+      if: "!cancelled() && (steps.firmware.outcome == 'success' || steps.firmware.outcome == 'failure')"
+      uses: actions/upload-artifact@v4
+      with:
+        name: R2S-Images-${{ github.run_attempt }}
+        path: |
+          ${{ env.OUT }}/*nanopi-r2s-*.img.gz
+          ${{ env.OUT }}/*nanopi-r2s.manifest
+          ${{ env.OUT }}/sha256sums
+          ${{ env.OUT }}/profiles.json
+        if-no-files-found: error
+        compression-level: 0
+        retention-days: 7
+    - name: 核验安装清单、完整镜像哈希、R2S 元数据和 gzip 正文
+      id: verify
+      run: |
+        set -eu -o pipefail
+        fw="$PWD/openwrt/staging_dir/host/bin/fwtool"
+        report="$PWD/report"
+        cd "$OUT"
+        shopt -s nullglob
+        m=(*-friendlyarm_nanopi-r2s.manifest)
+        [[ ${#m[@]} == 1 && -s sha256sums && -x "$fw" ]]
+        cp "${m[0]}" "$report/"
+        awk '{print $1}' "${m[0]}" | sort -u > "$report/installed.txt"
+        if grep -Fvx -f "$report/installed.txt" "$report/required.txt"; then echo '::error::成品缺包'; exit 1; fi
+        if grep -Ef "$report/forbidden.txt" "$report/installed.txt"; then exit 1; fi
+        tmp=$(mktemp -d)
+        trap 'rm -rf "$tmp"' EXIT
+        for fs in ext4 squashfs; do
+          img="${m[0]%.manifest}-$fs-sysupgrade.img.gz"
+          test -s "$img"
+          sha=$(awk -v n="$img" '{sub(/^\*/,"",$2);sub(/^\.\//,"",$2);if($2==n) print $1}' sha256sums)
+          [[ "$sha" =~ ^[[:xdigit:]]{64}$ ]]
+          echo "$sha  $img" | sha256sum -c -
+          cp -- "$img" "$tmp/body.gz"
+          meta="$report/$fs.json"
+          "$fw" -i "$meta" -t "$tmp/body.gz"
+          jq -e '.version.target=="rockchip/armv8" and (.supported_devices | index("friendlyarm,nanopi-r2s") != null)' "$meta"
+          gzip -t "$tmp/body.gz"
+          echo "$sha  $img" >> "$report/SHA256SUMS"
+        done
+        echo "R2S 两个镜像核验通过，KMS、UU、PassWall 双核心和 OpenClash 均在清单内。" >> "$GITHUB_STEP_SUMMARY"
+    - name: 收集诊断记录
+      if: failure()
+      run: |
+        mkdir -p report
+        for log in report/*.log; do
+          [[ -f "$log" ]] || continue
+          tail -1000 "$log" > "$log.tail.txt"
+          grep -Ei 'go.mod requires|error:|failed to build|no space left|fatal:|killed signal' "$log" | tail -80 > "$log.errors.txt" || true
+        done
+        df -h . > report/disk.txt
+    - name: 上传报告
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: R2S-Report-${{ github.run_attempt }}
+        path: |
+          report/
+          !report/*.log
+        retention-days: 7
+    - name: 编译失败时单独保留编译器缓存
+      if: failure() && inputs.mode != 'fresh' && steps.tools.outcome == 'success' && steps.compiler.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v4
+      continue-on-error: true
+      with:
+        path: openwrt/.ccache
+        key: ${{ steps.key.outputs.key }}-ccache
+# END-R2S-FIX
