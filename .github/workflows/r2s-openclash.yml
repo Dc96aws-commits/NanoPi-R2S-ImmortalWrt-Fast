@@ -3,33 +3,26 @@ on:
   push:
     branches: [main]
     paths: ['.github/workflows/r2s-openclash.yml']
-  workflow_run:
-    workflows: ['R2S Argon + Scheduled Reboot']
-    types: [completed]
-    branches: [main]
   workflow_dispatch:
     inputs:
       source:
         description: 已成功构建的原始固件，保留原始下载
         type: choice
-        default: 'R2S-Images-1'
+        default: 'R2S-Argon-Reboot-Images-1-1'
         options: ['R2S-Images-1', 'R2S-Argon-Reboot-Images-1-1']
 permissions:
   contents: read
   actions: read
 jobs:
   repack:
-    # 仅在创建工作流、指定的定时重启版成功后，以及用户手动发起时运行。
+    # 此次提交为已完成的定时重启版补包，之后由用户手动选择原固件。
     if: >-
-      (github.event_name == 'push' && github.event.before == '9a4aa787aa8a7ba60e7fcfd1234286bacdedae1b') ||
-      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
-      (github.event_name == 'workflow_run' && github.event.workflow_run.id == 52498215342 &&
-       github.event.workflow_run.head_sha == 'e2035b13dd66f59f6839001a989f03c20c822dcc' &&
-       github.event.workflow_run.conclusion == 'success')
+      (github.event_name == 'push' && github.event.before == '21d428325004d8b307d22846bebb4c203c142f6b') ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
-      REBOOT: ${{ github.event_name == 'workflow_run' || inputs.source == 'R2S-Argon-Reboot-Images-1-1' }}
+      REBOOT: ${{ github.event_name == 'push' || inputs.source == 'R2S-Argon-Reboot-Images-1-1' }}
       ARCHIVE: aae510c46001b8784b1480be94c3c740db9b387e5419604abaafa4189cd99c6d
       META: 9cb3180fe12147a5d70b46c40686f692cc8e9a4d88848c8da2dcbaf5908a7eb8
     defaults:
@@ -67,6 +60,8 @@ jobs:
         done
         if [[ "$REBOOT" == false ]]; then
           echo "465ba8e3976b4f2de0e02db605ee8a3ef9bb690e3eef65c3320f75d2f3906551  $img" | sha256sum -c -
+        else
+          echo "d8bc83e5f66d831c44cb444fa2e7d80548ceb85b3821484cc5c68b1ed0bebda7  $img" | sha256sum -c -
         fi
         awk '{print $1}' "$base.manifest" > ../installed
         required=(vlmcsd luci-app-vlmcsd luci-i18n-vlmcsd-zh-cn luci-app-uugamebooster uugamebooster luci-app-passwall sing-box xray-core luci-app-openclash luci-theme-argon dnsmasq-full)
